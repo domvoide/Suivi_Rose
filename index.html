@@ -51,10 +51,56 @@ const { useState, useEffect, useRef } = React;
 const FB_URL="https://suivi-rose-17601-default-rtdb.europe-west1.firebasedatabase.app";
 const FB_PATH=`${FB_URL}/tracker.json`;
 const FB_KEY="AIzaSyB1E5I3oN9MHcs0kaT3xv-4iaR_Hv86lhw";
-async function fbRead(){try{const r=await fetch(`${FB_PATH}?auth=${FB_KEY}`);if(!r.ok)return null;return await r.json();}catch{return null;}}
-async function fbWrite(d){try{await fetch(`${FB_PATH}?auth=${FB_KEY}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)});}catch{}}
+// Lecture : {ok:false} en cas d'échec (réseau, accès refusé…), jamais confondu avec une base vide
+async function fbGet(){
+  try{
+    const r=await fetch(`${FB_PATH}?auth=${FB_KEY}`,{headers:{"X-Firebase-ETag":"true"},cache:"no-store"});
+    if(!r.ok)return{ok:false};
+    return{ok:true,data:await r.json(),etag:r.headers.get("ETag")};
+  }catch{return{ok:false};}
+}
+// Écriture conditionnelle : refusée (conflict) si la base a changé depuis la lecture
+async function fbPut(d,etag){
+  try{
+    const r=await fetch(`${FB_PATH}?auth=${FB_KEY}`,{method:"PUT",headers:{"Content-Type":"application/json",...(etag?{"if-match":etag}:{})},body:JSON.stringify(d)});
+    if(r.status===412)return{ok:false,conflict:true};
+    return{ok:r.ok};
+  }catch{return{ok:false};}
+}
 
 function pad(n){return String(n).padStart(2,"0");}
+
+// Données lues sur le serveur, sous une forme toujours exploitable
+function normalizeData(d){
+  if(!d||typeof d!=="object")return{...DEFAULT,entries:[]};
+  const entries=Array.isArray(d.entries)?d.entries.filter(Boolean):Object.values(d.entries||{});
+  return{...DEFAULT,...d,entries};
+}
+function mergeEntries(d,extra){
+  const ids=new Set(d.entries.map(e=>e.id));
+  return{...d,entries:[...d.entries,...extra.filter(e=>e&&!ids.has(e.id))].sort((a,b)=>new Date(b.ts)-new Date(a.ts))};
+}
+// Copie des données sur ce téléphone : la plus récente + une par jour (3 derniers jours)
+const BK_PREFIX="bt_backup_";
+function listBackups(){
+  const out=[];
+  try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&k.startsWith(BK_PREFIX)){const v=JSON.parse(localStorage.getItem(k));if(v&&v.data&&v.data.entries)out.push({key:k,...v});}}}catch{}
+  return out.sort((a,b)=>b.savedAt.localeCompare(a.savedAt));
+}
+function latestBackup(){try{const v=JSON.parse(localStorage.getItem(BK_PREFIX+"latest"));return v&&v.data&&v.data.entries?v:null;}catch{return null;}}
+function saveBackup(d,{force}={}){
+  try{
+    if(!d||!d.entries||!d.entries.length)return;
+    const rec=JSON.stringify({savedAt:new Date().toISOString(),data:d});
+    const prev=latestBackup();
+    // ne remplace pas une copie nettement plus complète (perte côté serveur ?)
+    if(force||!prev||d.entries.length>=prev.data.entries.length*0.9)localStorage.setItem(BK_PREFIX+"latest",rec);
+    const day=BK_PREFIX+"day_"+new Date().toISOString().slice(0,10);
+    if(!localStorage.getItem(day))localStorage.setItem(day,rec);
+    const days=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&k.startsWith(BK_PREFIX+"day_"))days.push(k);}
+    days.sort().reverse().slice(3).forEach(k=>localStorage.removeItem(k));
+  }catch{}
+}
 function localNow(){const d=new Date();return`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;}
 function localHoursBefore(h){const d=new Date(Date.now()-h*3600000);return`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;}
 function isoToLocal(iso){const d=new Date(iso);return`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;}
@@ -1129,7 +1175,59 @@ function StatsTab({entries,data,onShowPDF,onShowMonthly}){
   </div>);
 }
 
-function Settings({data,onUpdate,syncStatus,mode,onMode}){
+function SyncBanner({loaded,syncStatus,shrink,onRestore}){
+  const box=(bg,color,children)=>(<div style={{background:bg,color,borderRadius:18,padding:"12px 14px",fontSize:13,fontWeight:700,lineHeight:1.4,marginBottom:16,display:"flex",gap:10,alignItems:"flex-start"}}>{children}</div>);
+  if(shrink)return box(C.redLight,C.red,<>
+    <Icon name="alert" size={20} style={{marginTop:1}}/>
+    <div style={{flex:1}}>
+      Il manque <strong>{shrink.missing} entrées</strong> sur le serveur par rapport à la copie gardée sur ce téléphone ({new Date(shrink.backup.savedAt).toLocaleString("fr-CH",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}).
+      <div style={{marginTop:8}}><SmallBtn color={C.red} onClick={()=>onRestore(shrink.backup.data.entries)}>Restaurer les entrées manquantes</SmallBtn></div>
+    </div>
+  </>);
+  if(!loaded&&syncStatus==="offline")return box(C.goldenLight,C.golden,<><Icon name="alert" size={20}/><div>Impossible de joindre le serveur. Vos données ne sont pas perdues : nouvel essai automatique…</div></>);
+  if(!loaded)return box(C.neutralLight,C.muted,<><Icon name="refresh" size={20}/><div>Chargement des données…</div></>);
+  if(syncStatus==="offline"||syncStatus==="error")return box(C.goldenLight,C.golden,<><Icon name="alert" size={20}/><div>Hors connexion : vos ajouts sont gardés et seront envoyés dès le retour du réseau.</div></>);
+  return null;
+}
+
+// Sauvegardes gardées sur ce téléphone, export / import de fichier
+function BackupSection({data,onRestore}){
+  const[backups]=useState(()=>listBackups());
+  const[confirm,setConfirm]=useState(null);
+  const fileRef=useRef(null);
+  function exportFile(){
+    const blob=new Blob([JSON.stringify(data)],{type:"application/json"});
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`suivi-rose-${new Date().toISOString().slice(0,10)}.json`;
+    document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
+  }
+  function importFile(e){
+    const f=e.target.files&&e.target.files[0];e.target.value="";
+    if(!f)return;
+    f.text().then(t=>{const j=JSON.parse(t);const d=normalizeData(j.data||j);if(!d.entries.length)throw 0;onRestore(d.entries);}).catch(()=>alert("Ce fichier n'est pas une sauvegarde Suivi Rose."));
+  }
+  const fmt=iso=>new Date(iso).toLocaleString("fr-CH",{weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+  return(<Card style={{padding:18}}>
+    <div style={{fontSize:15,fontWeight:800,marginBottom:4}}>Sauvegardes sur ce téléphone</div>
+    <div style={{fontSize:12,color:C.muted,fontWeight:600,lineHeight:1.4,marginBottom:12}}>Une copie est gardée à chaque synchronisation. Restaurer ajoute les entrées manquantes, sans rien supprimer.</div>
+    {!backups.length&&<div style={{fontSize:13,color:C.muted,fontWeight:700,marginBottom:12}}>Aucune copie pour l'instant.</div>}
+    {backups.map(b=>(<div key={b.key} style={{display:"flex",alignItems:"center",gap:10,padding:"10px 0",borderTop:`1px solid ${C.bg}`}}>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:14,fontWeight:800}}>{b.key.endsWith("latest")?"Dernière copie":"Copie du jour"}</div>
+        <div style={{fontSize:12,color:C.muted,fontWeight:600}}>{fmt(b.savedAt)} · {b.data.entries.length} entrées</div>
+      </div>
+      {confirm===b.key
+        ?<><SmallBtn color={C.accent} onClick={()=>{onRestore(b.data.entries);setConfirm(null);}}>Confirmer</SmallBtn><SmallBtn ghost onClick={()=>setConfirm(null)}>Annuler</SmallBtn></>
+        :<SmallBtn ghost onClick={()=>setConfirm(b.key)}>Restaurer</SmallBtn>}
+    </div>))}
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:12}}>
+      <Btn ghost color={C.muted} onClick={exportFile} style={{padding:"12px 10px",fontSize:14}}>Exporter un fichier</Btn>
+      <Btn ghost color={C.muted} onClick={()=>fileRef.current&&fileRef.current.click()} style={{padding:"12px 10px",fontSize:14}}>Importer un fichier</Btn>
+    </div>
+    <input ref={fileRef} type="file" accept="application/json,.json" onChange={importFile} style={{display:"none"}}/>
+  </Card>);
+}
+
+function Settings({data,onUpdate,syncStatus,mode,onMode,onRestore}){
   const[name,setName]=useState(data.babyName);
   const[birth,setBirth]=useState(data.birthDate);
   const[author,setAuthor]=useState(()=>{try{return localStorage.getItem("bt_author")||"";}catch{return"";}});
@@ -1154,6 +1252,7 @@ function Settings({data,onUpdate,syncStatus,mode,onMode}){
         </div>
       </Form>
     </Card>
+    <BackupSection data={data} onRestore={onRestore}/>
     <Btn ghost color={C.muted} onClick={()=>window.location.reload()}><IconLine name="refresh" style={{justifyContent:"center"}}>Recharger l'application</IconLine></Btn>
     <div style={{textAlign:"center",fontSize:13,color:C.muted,fontWeight:700}}><strong>{data.entries.length}</strong> entrées enregistrées</div>
   </div>);
@@ -1184,38 +1283,79 @@ function App(){
   const toastTimer=useRef(null);
   function showToast(text){clearTimeout(toastTimer.current);setToast({text,k:Date.now()});toastTimer.current=setTimeout(()=>setToast(null),1900);}
 
-  useEffect(()=>{
-    fbRead().then(remote=>{
-      if(remote&&remote.entries&&remote.entries.length>0){setData(remote);setSyncStatus("ok");}
-      else{fbWrite(DEFAULT).then(()=>setSyncStatus("ok"));}
-    }).catch(()=>setSyncStatus("offline"));
-  },[]);
+  // Modifications en attente d'envoi : fonctions appliquées à la version la plus récente du serveur
+  const pending=useRef([]);
+  const flushing=useRef(false);
+  const retryTimer=useRef(null);
+  const[loaded,setLoaded]=useState(false);
+  const[shrink,setShrink]=useState(null);
+  const withPending=base=>pending.current.reduce((d,op)=>op(d),base);
+
+  // Le serveur a-t-il soudain beaucoup moins d'entrées que la copie de ce téléphone ?
+  function checkShrink(base){
+    const bk=latestBackup();
+    if(bk&&bk.data.entries.length>=20&&base.entries.length<bk.data.entries.length*0.5){
+      const ids=new Set(base.entries.map(e=>e.id));
+      const missing=bk.data.entries.filter(e=>!ids.has(e.id));
+      setShrink(missing.length?{backup:bk,missing:missing.length}:null);
+    }else setShrink(null);
+  }
+
+  async function syncNow(){
+    const r=await fbGet();
+    if(!r.ok){setSyncStatus("offline");scheduleRetry();return;}
+    const base=normalizeData(r.data);
+    checkShrink(base);
+    setData(withPending(base));
+    setLoaded(true);
+    saveBackup(base);
+    if(pending.current.length)flush();else setSyncStatus("ok");
+  }
+  function scheduleRetry(){clearTimeout(retryTimer.current);retryTimer.current=setTimeout(()=>{pending.current.length?flush():syncNow();},15000);}
+
+  async function flush(){
+    if(flushing.current||!pending.current.length)return;
+    flushing.current=true;setSyncStatus("syncing");
+    try{
+      for(let attempt=0;attempt<5;attempt++){
+        const r=await fbGet();
+        if(!r.ok){setSyncStatus("offline");scheduleRetry();return;}
+        const ops=pending.current.slice();
+        const next=ops.reduce((d,op)=>op(d),normalizeData(r.data));
+        const w=await fbPut(next,r.etag);
+        if(w.ok){
+          pending.current=pending.current.slice(ops.length);
+          setData(withPending(next));setLoaded(true);saveBackup(next);checkShrink(next);
+          setSyncStatus(pending.current.length?"syncing":"ok");
+          break;
+        }
+        if(!w.conflict){setSyncStatus("error");scheduleRetry();return;}
+        // conflit : un autre téléphone a écrit entre-temps, on recommence sur sa version
+      }
+    }finally{flushing.current=false;}
+    if(pending.current.length)flush();
+  }
+  function commit(op){
+    pending.current.push(op);
+    setData(d=>op(d));
+    setSyncStatus("syncing");
+    clearTimeout(saveTimer.current);saveTimer.current=setTimeout(flush,400);
+  }
 
   useEffect(()=>{
-    function syncNow(){
-      fbRead().then(remote=>{
-        if(!remote)return;
-        setData(prev=>{
-          const ids=new Set(prev.entries.map(e=>e.id));
-          const newE=remote.entries.filter(e=>!ids.has(e.id));
-          if(!newE.length&&remote.babyName===prev.babyName)return prev;
-          return{...remote,entries:[...prev.entries,...newE].sort((a,b)=>new Date(b.ts)-new Date(a.ts))};
-        });
-        setSyncStatus("ok");
-      }).catch(()=>setSyncStatus("offline"));
-    }
+    syncNow();
     function onVisible(){if(document.visibilityState==="visible")syncNow();}
     document.addEventListener("visibilitychange",onVisible);
     const id=setInterval(()=>{if(document.visibilityState==="visible")syncNow();},2*60*1000);
-    return()=>{document.removeEventListener("visibilitychange",onVisible);clearInterval(id);};
+    return()=>{document.removeEventListener("visibilitychange",onVisible);clearInterval(id);clearTimeout(retryTimer.current);};
   },[]);
 
-  function persist(next){setData(next);setSyncStatus("syncing");clearTimeout(saveTimer.current);saveTimer.current=setTimeout(()=>{fbWrite(next).then(()=>setSyncStatus("ok")).catch(()=>setSyncStatus("error"));},800);}
   const author=()=>{try{return localStorage.getItem("bt_author")||"";}catch{return"";}};
-  function addEntry(payload){const entry={id:Date.now()+Math.random(),...payload,author:author()||undefined};persist({...data,entries:[entry,...data.entries]});setModal(null);const c=CATS[payload.cat];showToast(`Enregistré · ${c?c.label:""}`);}
-  function editEntry(payload){persist({...data,entries:data.entries.map(e=>e.id===modal.entry.id?{...e,...payload}:e)});setModal(null);showToast("Modifié");}
-  function deleteEntry(id){persist({...data,entries:data.entries.filter(e=>e.id!==id)});showToast("Entrée supprimée");}
-  function updateMeta(patch){persist({...data,...patch});showToast("Sauvegardé");}
+  function addEntry(payload){const entry={id:Date.now()+Math.random(),...payload,author:author()||undefined};commit(d=>({...d,entries:[entry,...d.entries.filter(e=>e.id!==entry.id)]}));setModal(null);const c=CATS[payload.cat];showToast(`Enregistré · ${c?c.label:""}`);}
+  function editEntry(payload){const id=modal.entry.id;commit(d=>({...d,entries:d.entries.map(e=>e.id===id?{...e,...payload}:e)}));setModal(null);showToast("Modifié");}
+  function deleteEntry(id){commit(d=>({...d,entries:d.entries.filter(e=>e.id!==id)}));showToast("Entrée supprimée");}
+  function updateMeta(patch){commit(d=>({...d,...patch}));showToast("Sauvegardé");}
+  function restoreEntries(extra){commit(d=>mergeEntries(d,extra));setShrink(null);showToast("Données restaurées");}
   const isEditing=modal&&modal.entry;
   const mType=modal?.type,mEntry=modal?.entry;
   function handleSave(p){isEditing?editEntry(p):addEntry(p);}
@@ -1275,6 +1415,7 @@ function App(){
 
     {/* Contenu */}
     <div key={tab+mode} className="page" style={{maxWidth:480,margin:"0 auto",padding:"18px 16px calc(120px + env(safe-area-inset-bottom))"}}>
+      <SyncBanner loaded={loaded} syncStatus={syncStatus} shrink={shrink} onRestore={restoreEntries}/>
       {tab==="home"&&(<div style={{display:"flex",flexDirection:"column",gap:24}}>
         <TodayStats entries={data.entries} onEdit={openEdit} onDelete={deleteEntry} onAdd={openModal} simple={simple}/>
         <div>
@@ -1301,7 +1442,7 @@ function App(){
       {tab==="journal"&&<Journal entries={data.entries} onDelete={deleteEntry} onEdit={openEdit}/>}
       {tab==="stats"&&<StatsTab entries={data.entries} data={data} onShowPDF={()=>setShowPDF(true)} onShowMonthly={()=>setShowMonthly(true)}/>}
       {tab==="weight"&&<WeightChart entries={data.entries} onAdd={()=>openModal("weight")}/>}
-      {tab==="settings"&&<Settings data={data} onUpdate={updateMeta} syncStatus={syncStatus} mode={mode} onMode={changeMode}/>}
+      {tab==="settings"&&<Settings data={data} onUpdate={updateMeta} syncStatus={syncStatus} mode={mode} onMode={changeMode} onRestore={restoreEntries}/>}
     </div>
 
     {/* Navigation */}
